@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: rootline-smart-plant-watering
+    runtime: python
+    plan: free
+    region: oregon
+    buildCommand: ""
+    startCommand: python server.py
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: ROOTLINE_ENV
+        value: production
+      - key: SIM
+        value: "1"
+      - key: ROOTLINE_PUBLIC_DEMO
+        value: "1"
+      - key: ROOTLINE_ALLOW_WEB_SETUP
+        value: "0"
+      - key: ROOTLINE_COOKIE_SECURE
+        value: "1"
+      - key: ROOTLINE_DB
+        value: /tmp/rootline.db
+      # Set these securely inside the Render dashboard (never commit real values):
+      - key: ROOTLINE_USER
+        sync: false
+      - key: ROOTLINE_PASSWORD
+        sync: false
+      - key: ROOTLINE_DEVICE_KEY
+        sync: false

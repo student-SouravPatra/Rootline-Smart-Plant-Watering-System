@@ -1,9 +1,10 @@
-// Rootline ESP32 firmware
+// Rootline ESP32 firmware (HTTP LAN + HTTPS Cloud with TLS validation)
 // Library: ArduinoJson (v7)
 // Wiring:  Capacitive sensor AOUT -> GPIO34, 1-channel relay IN -> GPIO26
 // Config:  Copy device/secrets.example.h -> device/secrets.h before uploading.
 
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include "secrets.h"
@@ -22,6 +23,7 @@ const int RAW_MAX_VALID = 4045;  // Above this usually means disconnected wire
 unsigned long maxPumpMs  = 5000;   // Hard ceiling per burst (updated from server)
 unsigned long cooldownMs = 60000;  // Minimum wait between waterings
 const unsigned long LOOP_MS = 10000;
+const int HTTP_TIMEOUT_MS = 8000;
 
 int threshold = 35;
 bool autoMode = true;
@@ -53,6 +55,36 @@ void ensureWiFi() {
   }
 }
 
+int postReading(const String &body, String &responseOut) {
+  String url = String(SERVER_URL);
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+
+  if (url.startsWith("https://")) {
+    if (strlen(ROOT_CA_CERT) == 0) {
+      Serial.println("ERROR: HTTPS requires ROOT_CA_CERT in secrets.h (refusing insecure TLS).");
+      return -10;
+    }
+    WiFiClientSecure client;
+    client.setCACert(ROOT_CA_CERT);
+    if (!http.begin(client, url)) return -11;
+    http.addHeader("Content-Type", "application/json");
+    if (strlen(DEVICE_KEY) > 0) http.addHeader("X-Device-Key", DEVICE_KEY);
+    int code = http.POST(body);
+    if (code == 200) responseOut = http.getString();
+    http.end();
+    return code;
+  }
+
+  if (!http.begin(url)) return -12;
+  http.addHeader("Content-Type", "application/json");
+  if (strlen(DEVICE_KEY) > 0) http.addHeader("X-Device-Key", DEVICE_KEY);
+  int code = http.POST(body);
+  if (code == 200) responseOut = http.getString();
+  http.end();
+  return code;
+}
+
 void setup() {
   Serial.begin(115200);
   digitalWrite(RELAY_PIN, RELAY_OFF);  // Keep pump OFF on boot
@@ -67,6 +99,7 @@ void loop() {
   bool valid = readMoisture(raw, pct);
 
   if (!valid) {
+    digitalWrite(RELAY_PIN, RELAY_OFF);  // Safety guarantee
     Serial.printf("INVALID sensor reading (raw=%d) - pump blocked for safety\n", raw);
     delay(LOOP_MS);
     return;
@@ -82,7 +115,7 @@ void loop() {
     Serial.printf("Watering plant=%s for %lu ms (moisture=%d%%)\n", PLANT_ID, runMs, pct);
     digitalWrite(RELAY_PIN, RELAY_ON);
     delay(runMs);
-    digitalWrite(RELAY_PIN, RELAY_OFF);
+    digitalWrite(RELAY_PIN, RELAY_OFF);  // Always turn OFF immediately after burst
     lastWateredAt = millis();
     pumpRan = true;
     ranSeconds = max(1, (int)(runMs / 1000));
@@ -91,13 +124,6 @@ void loop() {
   waterRequested = false;
 
   if (WiFi.status() == WL_CONNECTED) {
-    HTTPClient http;
-    http.begin(SERVER_URL);
-    http.addHeader("Content-Type", "application/json");
-    if (strlen(DEVICE_KEY) > 0) {
-      http.addHeader("X-Device-Key", DEVICE_KEY);
-    }
-
     JsonDocument doc;
     doc["plant_id"] = PLANT_ID;
     doc["moisture"] = pct;
@@ -110,10 +136,11 @@ void loop() {
 
     String body;
     serializeJson(doc, body);
-    int code = http.POST(body);
+    String respBody;
+    int code = postReading(body, respBody);
     if (code == 200) {
       JsonDocument resp;
-      if (!deserializeJson(resp, http.getString())) {
+      if (!deserializeJson(resp, respBody)) {
         if (!resp["threshold"].isNull()) threshold = resp["threshold"];
         if (!resp["auto"].isNull()) autoMode = resp["auto"];
         if (!resp["water"].isNull()) waterRequested = resp["water"];
@@ -122,9 +149,10 @@ void loop() {
         }
       }
     } else {
-      Serial.printf("Server HTTP %d\n", code);
+      Serial.printf("Server request failed (code=%d) - pump stays OFF safely\n", code);
     }
-    http.end();
+  } else {
+    Serial.println("Wi-Fi offline - continuing with safe local defaults");
   }
 
   Serial.printf("plant=%s raw=%d moisture=%d%% pump=%d\n", PLANT_ID, raw, pct, pumpRan);

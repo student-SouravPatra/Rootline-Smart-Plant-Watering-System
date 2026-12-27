@@ -116,7 +116,9 @@ python -m unittest discover -s tests -v
 ```
 GitHub Actions runs syntax checks and all 21 automated tests on every push and pull request to `main` across Python `3.11`, `3.12`, and `3.13`.
 
-## Troubleshooting & Security
+## Troubleshooting, Security & Deployment
+- Deployment guide (Render Blueprint, free-tier storage notes, backups): [docs/deployment.md](docs/deployment.md)
+- Health check endpoint: `GET /health` → `{"status": "ok", "mode": "demo" | "live"}`
 - Common issues and fixes: [docs/troubleshooting.md](docs/troubleshooting.md)
 - Security model & reporting: [SECURITY.md](SECURITY.md)
 - Interview & viva prep: [docs/viva-questions.md](docs/viva-questions.md)

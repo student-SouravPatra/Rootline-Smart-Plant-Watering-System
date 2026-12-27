@@ -335,6 +335,73 @@ class RootlineServerTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(hist["summary"]["watering_count"], 1)
 
+    # Phase 8: Deployment, health check, public demo isolation, backup
+    def test_health_endpoint_returns_ok_without_leaking_secrets(self):
+        code, body = self.req("GET", "/health", auth=False)
+        self.assertEqual(code, 200)
+        self.assertEqual(body["status"], "ok")
+        self.assertIn(body["mode"], ("demo", "live"))
+        self.assertNotIn("db", body)
+        self.assertNotIn("password", body)
+
+    def test_public_demo_endpoints_are_read_only_and_isolated(self):
+        orig = server.PUBLIC_DEMO
+        server.PUBLIC_DEMO = True
+        try:
+            code, state = self.req("GET", "/api/demo/state?plant=demo-fern", auth=False)
+            self.assertEqual(code, 200)
+            self.assertTrue(state["demo"])
+            self.assertTrue(state["read_only"])
+            self.assertEqual(len(state["plants"]), 3)
+            self.assertEqual(state["plant"]["id"], "demo-fern")
+
+            code, hist = self.req("GET", "/api/demo/history?plant=demo-fern&range=week", auth=False)
+            self.assertEqual(code, 200)
+            self.assertTrue(hist["read_only"])
+            self.assertEqual(len(hist["buckets"]), 7)
+
+            # Demo visitors cannot hit mutating endpoints without auth
+            code, _ = self.req("POST", "/api/water", {"plant_id": "demo-fern"}, auth=False)
+            self.assertEqual(code, 401)
+            code, _ = self.req("POST", "/api/settings", {"threshold": 70}, auth=False)
+            self.assertEqual(code, 401)
+        finally:
+            server.PUBLIC_DEMO = orig
+
+    def test_web_setup_disabled_in_production_mode(self):
+        orig = server.ALLOW_WEB_SETUP
+        server.ALLOW_WEB_SETUP = False
+        try:
+            code, me = self.req("GET", "/api/auth/me", auth=False)
+            self.assertEqual(code, 200)
+            self.assertFalse(me["setup_required"])
+            self.assertFalse(me["allow_web_setup"])
+
+            code, body = self.req(
+                "POST", "/api/auth/setup", {"username": "visitor", "password": TEST_PASSWORD}, auth=False
+            )
+            self.assertEqual(code, 403)
+            self.assertEqual(body["error"], "setup_disabled")
+        finally:
+            server.ALLOW_WEB_SETUP = orig
+
+    def test_online_database_backup_preserves_records(self):
+        import sqlite3
+
+        server.save_reading(61.5, False, "monstera")
+        backup_file = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        backup_file.close()
+        try:
+            server.backup_database(backup_file.name)
+            conn = sqlite3.connect(backup_file.name)
+            row = conn.execute("SELECT m FROM readings WHERE plant_id='monstera' ORDER BY t DESC LIMIT 1").fetchone()
+            conn.close()
+            self.assertIsNotNone(row)
+            self.assertEqual(row[0], 61.5)
+        finally:
+            if os.path.exists(backup_file.name):
+                os.remove(backup_file.name)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

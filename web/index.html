@@ -620,6 +620,10 @@
         <button id="auth-submit" class="btn-primary" type="submit">Continue</button>
         <p id="auth-msg" class="feedback error" aria-live="polite"></p>
       </form>
+      <div id="demo-cta-wrap" hidden style="margin-top:16px;padding-top:16px;border-top:1px solid var(--line);text-align:center;">
+        <button id="enter-demo-btn" class="btn-secondary" style="width:100%;" type="button">Explore live demo (read-only)</button>
+        <p style="font-size:0.8rem;color:var(--muted);margin:8px 0 0;">Simulated plants only — cannot control real hardware.</p>
+      </div>
     </div>
   </div>
 
@@ -629,6 +633,7 @@
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">R</span>
         <span>Rootline</span>
+        <span id="demo-badge" class="state-pill waiting" style="margin:0;padding:3px 10px;font-size:0.74rem;" hidden>Simulated Demo · Read Only</span>
       </div>
       <div class="top-actions">
         <button id="theme-toggle" class="btn-secondary" type="button" aria-label="Toggle light or dark mode">Dark</button>
@@ -761,6 +766,8 @@
     let activePlantId = localStorage.getItem("rootline_plant") || null;
     let activeRange = "day";
     let setupRequired = false;
+    let isDemoMode = false;
+    let publicDemoEnabled = false;
     let pollTimer = null;
 
     // --- Theme ---
@@ -799,10 +806,12 @@
     // --- Auth UI ---
     function showAuth(isSetup) {
       setupRequired = isSetup;
+      isDemoMode = false;
       clearInterval(pollTimer);
       pollTimer = null;
       $("app-view").hidden = true;
       $("auth-view").hidden = false;
+      $("demo-cta-wrap").hidden = !publicDemoEnabled;
       $("auth-title").textContent = isSetup ? "Create your account" : "Sign in";
       $("auth-desc").textContent = isSetup
         ? "First-time setup: choose a username and password (8+ characters)."
@@ -813,13 +822,23 @@
       $("auth-user").focus();
     }
 
-    function showApp() {
+    function showApp(demo = false) {
+      isDemoMode = demo;
       $("auth-view").hidden = true;
       $("app-view").hidden = false;
+      $("demo-badge").hidden = !demo;
+      $("add-plant-btn").hidden = demo;
+      $("logout-btn").textContent = demo ? "Sign in" : "Log out";
       refreshAll();
       clearInterval(pollTimer);
       pollTimer = setInterval(refreshAll, 3000);
     }
+
+    $("enter-demo-btn").onclick = () => {
+      activePlantId = "demo-monstera";
+      setMsg("Read-only demo: pump and settings are disabled for visitors.");
+      showApp(true);
+    };
 
     $("auth-form").onsubmit = async e => {
       e.preventDefault();
@@ -838,6 +857,7 @@
     };
 
     $("logout-btn").onclick = async () => {
+      if (isDemoMode) return showAuth(false);
       await api("/api/auth/logout", { method: "POST", body: "{}" });
       showAuth(false);
     };
@@ -862,26 +882,32 @@
         };
         wrap.appendChild(btn);
       }
-      $("delete-plant-btn").disabled = plants.length <= 1;
+      $("delete-plant-btn").disabled = isDemoMode || plants.length <= 1;
+      $("delete-plant-btn").hidden = isDemoMode;
     }
 
     // --- State & History rendering ---
     async function refreshAll() {
       const q = activePlantId ? `?plant=${encodeURIComponent(activePlantId)}` : "";
+      const stateUrl = isDemoMode ? `/api/demo/state${q}` : `/api/state${q}`;
       try {
-        const stateRes = await api(`/api/state${q}`);
+        const stateRes = await api(stateUrl);
         if (!stateRes.ok) throw new Error(stateRes.data.error || "Server error");
         const d = stateRes.data;
         activePlantId = d.plant.id;
-        localStorage.setItem("rootline_plant", activePlantId);
+        if (!isDemoMode) localStorage.setItem("rootline_plant", activePlantId);
 
         renderPlantTabs(d.plants);
         $("plant-name").textContent = d.plant.name;
-        const modeTxt = d.sim ? "Demo mode" : "Live sensor";
+        const modeTxt = isDemoMode ? "Simulated Demo (Read Only)" : (d.sim ? "Demo mode" : "Live sensor");
         $("plant-sub").textContent = d.plant.species ? `${d.plant.species} · ${modeTxt}` : modeTxt;
 
         // Controls (skip overwriting if user is editing)
         $("auto-toggle").checked = d.auto;
+        $("auto-toggle").disabled = isDemoMode;
+        $("threshold-slider").disabled = isDemoMode;
+        $("max-pump-input").disabled = isDemoMode;
+        $("cooldown-input").disabled = isDemoMode;
         if (document.activeElement !== $("threshold-slider")) {
           $("threshold-slider").value = d.threshold;
           $("threshold-val").textContent = d.threshold + "%";
@@ -891,8 +917,13 @@
         $("threshold-mark").style.bottom = d.threshold + "%";
 
         const cd = d.safety.cooldown_remaining;
-        $("water-btn").disabled = cd > 0;
-        $("water-btn").textContent = cd > 0 ? `Cooldown (${cd}s)` : "Water now";
+        if (isDemoMode) {
+          $("water-btn").disabled = true;
+          $("water-btn").textContent = "Pump disabled in public demo";
+        } else {
+          $("water-btn").disabled = cd > 0;
+          $("water-btn").textContent = cd > 0 ? `Cooldown (${cd}s)` : "Water now";
+        }
         if (d.safety.blocked_reason) setMsg(d.safety.blocked_reason, "warn");
 
         // Pot visual & clear states
@@ -929,7 +960,10 @@
         }
 
         // History
-        const hRes = await api(`/api/history?plant=${encodeURIComponent(activePlantId)}&range=${activeRange}`);
+        const histUrl = isDemoMode
+          ? `/api/demo/history?plant=${encodeURIComponent(activePlantId)}&range=${activeRange}`
+          : `/api/history?plant=${encodeURIComponent(activePlantId)}&range=${activeRange}`;
+        const hRes = await api(histUrl);
         if (hRes.ok) renderHistory(hRes.data, d.threshold);
       } catch (err) {
         if (err.message === "unauthorized") return;
@@ -1084,7 +1118,8 @@
     (async () => {
       try {
         const { data } = await api("/api/auth/me");
-        if (data.authenticated) showApp();
+        publicDemoEnabled = Boolean(data.public_demo);
+        if (data.authenticated) showApp(false);
         else showAuth(Boolean(data.setup_required));
       } catch {
         showAuth(false);

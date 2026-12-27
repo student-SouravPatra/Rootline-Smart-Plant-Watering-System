@@ -15,6 +15,7 @@ import os
 import random
 import re
 import secrets
+import signal
 import sqlite3
 import threading
 import time
@@ -26,6 +27,14 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("ROOTLINE_DB", os.path.join(BASE, "plant.db"))
 SIM = os.environ.get("SIM", "1") == "1"
 PORT = int(os.environ.get("PORT", "8000"))
+IS_PRODUCTION = (
+    os.environ.get("ROOTLINE_ENV", "").lower() == "production"
+    or bool(os.environ.get("RENDER"))
+)
+PUBLIC_DEMO = os.environ.get("ROOTLINE_PUBLIC_DEMO", "1" if SIM else "0") == "1"
+ALLOW_WEB_SETUP = os.environ.get(
+    "ROOTLINE_ALLOW_WEB_SETUP", "0" if IS_PRODUCTION else "1"
+) == "1"
 
 DEFAULT_MAX_PUMP = int(os.environ.get("MAX_PUMP_SECONDS", "10"))
 DEFAULT_COOLDOWN = int(os.environ.get("COOLDOWN_SECONDS", "60"))
@@ -107,6 +116,135 @@ def init_db(path=None):
     PENDING_REQUESTS.clear()
     BLOCKED_REASONS.clear()
     FAILED_LOGINS.clear()
+
+
+def backup_database(dest_path):
+    """Create a safe online SQLite backup without locking live reads."""
+    dest_dir = os.path.dirname(os.path.abspath(dest_path))
+    if dest_dir:
+        os.makedirs(dest_dir, exist_ok=True)
+    with lock:
+        dest = sqlite3.connect(dest_path)
+        try:
+            db.backup(dest)
+        finally:
+            dest.close()
+
+
+# --- Isolated Read-Only Public Portfolio Demo ---
+_DEMO_PLANTS = (
+    {"id": "demo-monstera", "name": "Monstera", "species": "Monstera deliciosa", "threshold": 38, "base": 58.0, "phase": 0},
+    {"id": "demo-basil", "name": "Kitchen Basil", "species": "Ocimum basilicum", "threshold": 45, "base": 41.0, "phase": 2},
+    {"id": "demo-fern", "name": "Boston Fern", "species": "Nephrolepis exaltata", "threshold": 52, "base": 62.0, "phase": 4},
+)
+
+
+def _demo_moisture_at(plant, ts):
+    """Deterministic smooth simulated moisture curve (never touches real DB)."""
+    cycle = (ts / 600.0 + plant["phase"]) % 6.0
+    if cycle < 0.25:
+        return round(min(82.0, plant["base"] + 20.0), 1), True
+    return round(max(18.0, min(80.0, plant["base"] + 16.0 - cycle * 4.8)), 1), False
+
+
+def build_demo_state(plant_id=None, now=None):
+    now = time.time() if now is None else now
+    plants_out = []
+    selected = _DEMO_PLANTS[0]
+    for p in _DEMO_PLANTS:
+        m, pump = _demo_moisture_at(p, now)
+        status = "watering" if pump else ("thirsty" if m < p["threshold"] else "happy")
+        plants_out.append(
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "species": p["species"],
+                "threshold": p["threshold"],
+                "auto": True,
+                "max_pump_seconds": DEFAULT_MAX_PUMP,
+                "cooldown_seconds": DEFAULT_COOLDOWN,
+                "cooldown_remaining": 0,
+                "moisture": m,
+                "pump": pump,
+                "last_seen": now,
+                "status": status,
+            }
+        )
+        if p["id"] == plant_id:
+            selected = p
+
+    readings = []
+    for i in range(59, -1, -1):
+        t = now - i * 30
+        m, pump = _demo_moisture_at(selected, t)
+        readings.append([round(t, 1), m, int(pump)])
+
+    return {
+        "sim": True,
+        "demo": True,
+        "read_only": True,
+        "plant": {"id": selected["id"], "name": selected["name"], "species": selected["species"]},
+        "plants": plants_out,
+        "threshold": selected["threshold"],
+        "auto": True,
+        "readings": readings,
+        "safety": {
+            "max_pump_seconds": DEFAULT_MAX_PUMP,
+            "cooldown_seconds": DEFAULT_COOLDOWN,
+            "cooldown_remaining": 0,
+            "blocked_reason": "",
+        },
+    }
+
+
+def build_demo_history(plant_id=None, range_name="day", now=None):
+    now = time.time() if now is None else now
+    if range_name not in ("day", "week"):
+        range_name = "day"
+    selected = next((p for p in _DEMO_PLANTS if p["id"] == plant_id), _DEMO_PLANTS[0])
+    window = 86400 if range_name == "day" else 7 * 86400
+    since = now - window
+    bucket_count = 24 if range_name == "day" else 7
+    bucket_size = window / bucket_count
+
+    buckets = []
+    events = []
+    m_vals = []
+    for i in range(bucket_count):
+        start = since + i * bucket_size
+        mid = start + bucket_size / 2.0
+        m, _ = _demo_moisture_at(selected, mid)
+        m_vals.append(m)
+        watered = 1 if (i + selected["phase"]) % (5 if range_name == "day" else 2) == 0 else 0
+        buckets.append({"start": round(start, 1), "avg_moisture": m, "waterings": watered})
+        if watered:
+            events.append(
+                {
+                    "t": round(mid, 1),
+                    "duration_seconds": 2,
+                    "trigger": "auto" if i % 2 == 0 else "manual",
+                    "moisture_before": round(max(15.0, m - 12.0), 1),
+                }
+            )
+    events.sort(key=lambda e: e["t"], reverse=True)
+    return {
+        "plant_id": selected["id"],
+        "demo": True,
+        "read_only": True,
+        "range": range_name,
+        "since": since,
+        "until": now,
+        "readings": [],
+        "events": events,
+        "buckets": buckets,
+        "summary": {
+            "watering_count": len(events),
+            "total_seconds": sum(e["duration_seconds"] for e in events),
+            "avg_moisture": round(sum(m_vals) / len(m_vals), 1) if m_vals else None,
+            "min_moisture": round(min(m_vals), 1) if m_vals else None,
+            "max_moisture": round(max(m_vals), 1) if m_vals else None,
+        },
+    }
 
 
 def ensure_default_plants():
@@ -581,71 +719,98 @@ class Handler(SimpleHTTPRequestHandler):
             FAILED_LOGINS.pop(ip, None)
 
     def do_GET(self):
-        parsed = urlparse(self.path)
-        path = parsed.path
-        qs = parse_qs(parsed.query)
+        try:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
 
-        if path == "/api/auth/me":
-            user = self.current_user()
-            return self.send_json(
-                {
-                    "authenticated": bool(user),
-                    "username": user,
-                    "setup_required": not has_users(),
-                }
-            )
+            if path == "/health":
+                try:
+                    with lock:
+                        db.execute("SELECT 1").fetchone()
+                    return self.send_json({"status": "ok", "mode": "demo" if SIM else "live"}, 200)
+                except Exception:
+                    return self.send_json({"status": "error"}, 503)
 
-        if path == "/api/plants":
-            if not self.require_auth():
-                return
-            return self.send_json({"plants": list_plants()})
+            if path == "/api/auth/me":
+                user = self.current_user()
+                return self.send_json(
+                    {
+                        "authenticated": bool(user),
+                        "username": user,
+                        "setup_required": (not has_users()) and ALLOW_WEB_SETUP,
+                        "allow_web_setup": ALLOW_WEB_SETUP,
+                        "public_demo": PUBLIC_DEMO,
+                    }
+                )
 
-        if path == "/api/state":
-            if not self.require_auth():
-                return
-            p = get_plant(qs.get("plant", [None])[0])
-            if not p:
-                return self.send_json({"error": "no plants"}, 404)
-            pid = p["id"]
-            with lock:
-                rows = db.execute(
-                    "SELECT t, m, pump FROM readings WHERE plant_id=? AND sim=? ORDER BY t DESC LIMIT 60",
-                    (pid, int(SIM)),
-                ).fetchall()
-            rem = cooldown_remaining(p)
-            return self.send_json(
-                {
-                    "sim": SIM,
-                    "plant": {
-                        "id": pid,
-                        "name": p["name"],
-                        "species": p["species"],
-                    },
-                    "plants": list_plants(),
-                    "threshold": p["threshold"],
-                    "auto": bool(p["auto"]),
-                    "readings": [[r["t"], r["m"], r["pump"]] for r in rows[::-1]],
-                    "safety": {
-                        "max_pump_seconds": p["max_pump_seconds"],
-                        "cooldown_seconds": p["cooldown_seconds"],
-                        "cooldown_remaining": rem,
-                        "blocked_reason": BLOCKED_REASONS.get(pid, "") if rem > 0 else "",
-                    },
-                }
-            )
+            if path == "/api/demo/state":
+                if not PUBLIC_DEMO:
+                    return self.send_json({"error": "demo disabled"}, 404)
+                return self.send_json(build_demo_state(qs.get("plant", [None])[0]))
 
-        if path == "/api/history":
-            if not self.require_auth():
-                return
-            p = get_plant(qs.get("plant", [None])[0])
-            if not p:
-                return self.send_json({"error": "no plants"}, 404)
-            return self.send_json(get_history(p["id"], qs.get("range", ["day"])[0]))
+            if path == "/api/demo/history":
+                if not PUBLIC_DEMO:
+                    return self.send_json({"error": "demo disabled"}, 404)
+                return self.send_json(
+                    build_demo_history(qs.get("plant", [None])[0], qs.get("range", ["day"])[0])
+                )
 
-        if path.startswith("/api/"):
-            return self.send_json({"error": "not found"}, 404)
+            if path == "/api/plants":
+                if not self.require_auth():
+                    return
+                return self.send_json({"plants": list_plants()})
 
-        return super().do_GET()
+            if path == "/api/state":
+                if not self.require_auth():
+                    return
+                p = get_plant(qs.get("plant", [None])[0])
+                if not p:
+                    return self.send_json({"error": "no plants"}, 404)
+                pid = p["id"]
+                with lock:
+                    rows = db.execute(
+                        "SELECT t, m, pump FROM readings WHERE plant_id=? AND sim=? ORDER BY t DESC LIMIT 60",
+                        (pid, int(SIM)),
+                    ).fetchall()
+                rem = cooldown_remaining(p)
+                return self.send_json(
+                    {
+                        "sim": SIM,
+                        "demo": False,
+                        "read_only": False,
+                        "plant": {
+                            "id": pid,
+                            "name": p["name"],
+                            "species": p["species"],
+                        },
+                        "plants": list_plants(),
+                        "threshold": p["threshold"],
+                        "auto": bool(p["auto"]),
+                        "readings": [[r["t"], r["m"], r["pump"]] for r in rows[::-1]],
+                        "safety": {
+                            "max_pump_seconds": p["max_pump_seconds"],
+                            "cooldown_seconds": p["cooldown_seconds"],
+                            "cooldown_remaining": rem,
+                            "blocked_reason": BLOCKED_REASONS.get(pid, "") if rem > 0 else "",
+                        },
+                    }
+                )
+
+            if path == "/api/history":
+                if not self.require_auth():
+                    return
+                p = get_plant(qs.get("plant", [None])[0])
+                if not p:
+                    return self.send_json({"error": "no plants"}, 404)
+                return self.send_json(get_history(p["id"], qs.get("range", ["day"])[0]))
+
+            if path.startswith("/api/"):
+                return self.send_json({"error": "not found"}, 404)
+
+            return super().do_GET()
+        except Exception:
+            return self.send_json({"error": "internal server error"}, 500)
 
     def do_DELETE(self):
         if not self._check_csrf():
@@ -680,6 +845,11 @@ class Handler(SimpleHTTPRequestHandler):
 
             # --- Auth routes ---
             if path == "/api/auth/setup":
+                if not ALLOW_WEB_SETUP:
+                    return self.send_json(
+                        {"error": "setup_disabled", "message": "Web setup is disabled in production."},
+                        403,
+                    )
                 if has_users():
                     return self.send_json({"error": "already configured"}, 409)
                 username = str(d.get("username", "")).strip()
@@ -842,6 +1012,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json({"error": "not found"}, 404)
         except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
             self.send_json({"error": "bad data", "message": str(exc)}, 400)
+        except Exception:
+            self.send_json({"error": "internal server error"}, 500)
 
     def log_message(self, *args):
         pass
@@ -887,7 +1059,16 @@ def main():
         action="store_true",
         help="Interactively set or reset the local administrator username and password",
     )
+    parser.add_argument(
+        "--backup",
+        metavar="PATH",
+        help="Create a safe online SQLite backup copy at PATH and exit",
+    )
     args = parser.parse_args()
+    if args.backup:
+        backup_database(args.backup)
+        print(f"Database backup written to {args.backup}")
+        return
     if args.reset_admin:
         run_reset_admin_cli()
         return
@@ -897,10 +1078,32 @@ def main():
             "WARNING: SIM=0 with no ROOTLINE_DEVICE_KEY set. "
             "Set ROOTLINE_DEVICE_KEY to authenticate ESP32 requests."
         )
+    if IS_PRODUCTION and not has_users():
+        print(
+            "WARNING: Production mode has no admin user configured. "
+            "Set ROOTLINE_USER and ROOTLINE_PASSWORD environment variables."
+        )
     if SIM:
         threading.Thread(target=simulate, daemon=True).start()
-    print(f"Open http://localhost:{PORT}")
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+
+    httpd = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+
+    def _shutdown(signum, frame):
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _shutdown)
+        except (ValueError, OSError):
+            pass
+
+    print(f"Rootline listening on http://0.0.0.0:{PORT} (mode={'demo' if SIM else 'live'})")
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+        if db is not None:
+            db.close()
 
 
 if __name__ == "__main__":
