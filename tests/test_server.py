@@ -298,6 +298,43 @@ class RootlineServerTests(unittest.TestCase):
             if os.path.exists(old_db.name):
                 os.remove(old_db.name)
 
+    def test_reset_admin_replaces_account_revokes_sessions_and_preserves_data(self):
+        self.login_test_user()
+        # Save custom plant setting, reading, and watering event
+        code, _ = self.req("POST", "/api/settings", {"plant_id": "monstera", "threshold": 52})
+        self.assertEqual(code, 200)
+        server.save_reading(44.5, True, "monstera")
+        server.save_watering_event(3, "manual", 44.5, "monstera")
+
+        new_pw = secrets.token_urlsafe(12)
+        with self.assertRaises(ValueError):
+            server.reset_admin_credentials("admin", "short")
+        with self.assertRaises(ValueError):
+            server.reset_admin_credentials("a", new_pw)
+
+        server.reset_admin_credentials("newadmin", new_pw)
+
+        # Old session cookie is revoked
+        code, _ = self.req("GET", "/api/state?plant=monstera")
+        self.assertEqual(code, 401)
+        # Old password no longer works
+        code, _ = self.req(
+            "POST", "/api/auth/login", {"username": "grower", "password": TEST_PASSWORD}, auth=False
+        )
+        self.assertEqual(code, 401)
+        # New credentials work and all data is preserved
+        code, _ = self.req(
+            "POST", "/api/auth/login", {"username": "newadmin", "password": new_pw}, auth=False
+        )
+        self.assertEqual(code, 200)
+        code, state = self.req("GET", "/api/state?plant=monstera")
+        self.assertEqual(code, 200)
+        self.assertEqual(state["threshold"], 52)
+        self.assertEqual(state["readings"][-1][1], 44.5)
+        code, hist = self.req("GET", "/api/history?plant=monstera&range=day")
+        self.assertEqual(code, 200)
+        self.assertEqual(hist["summary"]["watering_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

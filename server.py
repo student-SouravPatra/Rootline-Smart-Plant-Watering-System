@@ -155,6 +155,29 @@ def create_user(username, password):
         db.commit()
 
 
+def reset_admin_credentials(username, password):
+    """Securely replace the local admin account and revoke all active sessions.
+
+    Preserves all plants, readings, watering_events, and settings tables.
+    Never logs or returns passwords, salts, hashes, or session tokens.
+    """
+    username = str(username).strip()
+    if len(username) < 2 or len(username) > 40:
+        raise ValueError("Username must be 2-40 characters")
+    if len(password) < 8:
+        raise ValueError("Password must be at least 8 characters")
+    salt_hex, pw_hash = hash_password(password)
+    with lock:
+        db.execute("DELETE FROM sessions")
+        db.execute("DELETE FROM users")
+        db.execute(
+            "INSERT INTO users(username, salt, pw_hash, created_at) VALUES(?, ?, ?, ?)",
+            (username, salt_hex, pw_hash, time.time()),
+        )
+        db.commit()
+    FAILED_LOGINS.clear()
+
+
 def verify_user(username, password):
     with lock:
         row = db.execute(
@@ -827,7 +850,48 @@ class Handler(SimpleHTTPRequestHandler):
 init_db()
 
 
+def run_reset_admin_cli():
+    """Interactive local password reset using hidden getpass input."""
+    import getpass
+
+    print("Rootline — Local Administrator Account Reset")
+    print("This replaces the login account and signs out existing sessions.")
+    print("All plants, settings, sensor readings, and watering history are preserved.\n")
+
+    username = input("New username (2-40 chars): ").strip()
+    if not (2 <= len(username) <= 40):
+        print("Error: username must be 2-40 characters.")
+        raise SystemExit(1)
+
+    pw1 = getpass.getpass("New password (min 8 chars, hidden): ")
+    if len(pw1) < 8:
+        print("Error: password must be at least 8 characters.")
+        raise SystemExit(1)
+
+    pw2 = getpass.getpass("Confirm new password (hidden): ")
+    if not hmac.compare_digest(pw1, pw2):
+        print("Error: passwords do not match.")
+        raise SystemExit(1)
+
+    reset_admin_credentials(username, pw1)
+    print(f"Done. Administrator account '{username}' has been saved and old sessions were revoked.")
+    print("Start the server with: python server.py")
+
+
 def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Rootline smart plant watering server")
+    parser.add_argument(
+        "--reset-admin",
+        action="store_true",
+        help="Interactively set or reset the local administrator username and password",
+    )
+    args = parser.parse_args()
+    if args.reset_admin:
+        run_reset_admin_cli()
+        return
+
     if not SIM and not DEVICE_KEY:
         print(
             "WARNING: SIM=0 with no ROOTLINE_DEVICE_KEY set. "
