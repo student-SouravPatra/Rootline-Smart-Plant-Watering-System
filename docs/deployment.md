@@ -11,7 +11,7 @@ Rootline uses **only the Python 3 standard library**, so it deploys on Render wi
 > **Important Free-Tier Storage Limitation:** Render's **Free** web service plan uses an **ephemeral filesystem**. Any data written to `/tmp/rootline.db` resets when the service restarts or redeploys. For persistent real-hardware storage across redeploys, you must either upgrade to a Render paid plan with a Persistent Disk (and point `ROOTLINE_DB` to the mount path, e.g. `/var/data/plant.db`) or run `server.py` locally/on a Raspberry Pi with a local SQLite file.
 
 ## Step-by-Step Deployment on Render
-1. Push this repository to GitHub (`student-SouravPatra/rootline-smart-plant-watering-system`).
+1. Push this repository to GitHub (`student-SouravPatra/Rootline-Smart-Plant-Watering-System`).
 2. Sign in to [Render](https://render.com) and click **New → Blueprint**.
 3. Select the repository — Render detects `render.yaml` automatically.
 4. Set the three secret environment variables (marked `sync: false`):

@@ -1,8 +1,8 @@
-# Rootline — Intelligent Plant Watering System
+# Rootline — Smart Plant Watering System
 
 An intelligent IoT-based plant watering system featuring an ESP32, a zero-dependency Python backend, SQLite persistence, automated safety guardrails, secure session and device authentication, and a calm mobile-first multi-plant web dashboard.
 
-![Tests](https://github.com/student-SouravPatra/rootline-smart-plant-watering-system/actions/workflows/test.yml/badge.svg)
+![Tests](https://github.com/student-SouravPatra/Rootline-Smart-Plant-Watering-System/actions/workflows/test.yml/badge.svg)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)
 ![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)
 
@@ -56,8 +56,8 @@ See [docs/architecture.md](docs/architecture.md) for full details and safety flo
 
 ## Quick Start (Demo Mode — Under 5 Commands)
 ```bash
-git clone https://github.com/student-SouravPatra/rootline-smart-plant-watering-system.git
-cd rootline-smart-plant-watering-system
+git clone https://github.com/student-SouravPatra/Rootline-Smart-Plant-Watering-System.git
+cd Rootline-Smart-Plant-Watering-System
 python server.py
 ```
 Open `http://localhost:8000` and complete the first-time account setup (password 8+ characters). Demo mode seeds **Monstera** and **Kitchen Basil** automatically.
@@ -87,7 +87,7 @@ $env:SIM="0"; $env:ROOTLINE_DEVICE_KEY="your-random-key"; python server.py
 
 ## Repository Structure
 ```text
-rootline-smart-plant-watering-system/
+Rootline-Smart-Plant-Watering-System/
 ├── .github/workflows/test.yml   # GitHub Actions CI matrix (Python 3.11–3.13)
 ├── device/
 │   ├── plant.ino                # ESP32 firmware with safety limits & Wi-Fi reconnect
